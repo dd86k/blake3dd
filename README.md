@@ -7,9 +7,8 @@ BLAKE3 in pure D, no C dependencies.
 - Hash, keyed hash, and key derivation modes.
 - Extendable output (XOF), any multiple of 8 bits.
 - Optional multithreading via `std.parallelism`.
+- SIMD via `__vector` when the target allows it (DMD, GDC, LDC).
 - Validated against the official test vectors.
-
-Scalar only, no SIMD yet.
 
 ## Usage
 
@@ -113,15 +112,32 @@ b3.key(key32);
 b3.output(buffer);
 ```
 
+### SIMD
+
+Whole chunks and their parent nodes are hashed several at a time, one per
+vector lane. The width is picked at compile time from the target:
+
+| Compiler | Lanes                                             |
+|----------|---------------------------------------------------|
+| LDC      | 16 (AVX-512F), 8 (AVX2), 4 (SSE2, NEON)           |
+| GDC      | 16, 8, or 4, whichever `__vector` the target has  |
+| DMD      | 4 (`D_SIMD`, SSE2)                                |
+
+AVX2 and AVX-512 need `-mcpu=native` (LDC, DMD) or `-march=native` (GDC), or
+an equivalent. Other targets fall back to scalar code. `-version=BLAKE3DD_NO_SIMD`
+forces the scalar path. Small inputs, partial chunks, and output stay scalar.
+
 ## Performance
 
-512 MiB, LDC `-O3 -release -mcpu=native`, 32 cores (Ryzen 9 5950X):
+512 MiB, `release-native` build, 32 cores (Ryzen 9 5950X, AVX2):
 
-| Threads | 1   | 2    | 4    | 8    | 16   | 32    |
-|---------|-----|------|------|------|------|-------|
-| MiB/s   | 739 | 1298 | 2312 | 4010 | 6603 | 10155 |
+| Threads | 1    | 2    | 4     | 8     | 16    | 32    |
+|---------|------|------|-------|-------|-------|-------|
+| LDC     | 3594 | 5819 | 10038 | 18509 | 24185 | 24970 |
+| GDC     | 3269 | 5337 | 9826  | 15728 | 22671 | 25552 |
+| DMD     | 666  | 1193 | 2212  | 3925  | 6037  | 8151  |
 
-Prefer LDC. Single-threaded, GDC reaches ~640 MiB/s and DMD ~240 MiB/s.
+In MiB/s. Prefer LDC or GDC.
 
 To reproduce:
 

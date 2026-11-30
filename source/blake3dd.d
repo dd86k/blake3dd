@@ -370,14 +370,47 @@ uint[8] subtreeCV(scope const(ubyte)[] input,
     const ref uint[8] key, ulong counter, uint flags)
     pure nothrow @nogc
 {
-    if (input.length == ChunkLength)
-        return chunkCV(input, key, counter, flags);
+    size_t count = input.length / ChunkLength;
+    if (count > LeafChunks)
+    {
+        size_t half = input.length / 2;
+        uint[16] m = void;
+        m[0 .. 8] = subtreeCV(input[0 .. half], key, counter, flags);
+        m[8 .. 16] = subtreeCV(input[half .. $], key, counter + half / ChunkLength, flags);
+        return compress(key, m, BlockLength, 0, flags | Flag.parent)[0 .. 8];
+    }
 
-    size_t half = input.length / 2;
-    uint[16] m = void;
-    m[0 .. 8] = subtreeCV(input[0 .. half], key, counter, flags);
-    m[8 .. 16] = subtreeCV(input[half .. $], key, counter + half / ChunkLength, flags);
-    return compress(key, m, BlockLength, 0, flags | Flag.parent)[0 .. 8];
+    uint[8][LeafChunks] cvs = void;
+    size_t i;
+    static if (Lanes > 1)
+    {
+        for (; i + Lanes <= count; i += Lanes)
+            chunksCV!Lanes(input[i * ChunkLength .. (i + Lanes) * ChunkLength],
+                key, counter + i, flags, cvs[i .. i + Lanes]);
+    }
+    for (; i < count; i++)
+        cvs[i] = chunkCV(input[i * ChunkLength .. (i + 1) * ChunkLength],
+            key, counter + i, flags);
+
+    // Merge pairs in place, level by level.
+    for (; count > 1; count /= 2)
+    {
+        i = 0;
+        static if (Lanes > 1)
+        {
+            for (; i + Lanes <= count / 2; i += Lanes)
+                parentsCV!Lanes(cvs[2 * i .. 2 * (i + Lanes)], key, flags,
+                    cvs[i .. i + Lanes]);
+        }
+        for (; i < count / 2; i++)
+        {
+            uint[16] m = void;
+            m[0 .. 8] = cvs[2 * i];
+            m[8 .. 16] = cvs[2 * i + 1];
+            cvs[i] = compress(key, m, BlockLength, 0, flags | Flag.parent)[0 .. 8];
+        }
+    }
+    return cvs[0];
 }
 
 uint[8] chunkCV(scope const(ubyte)[] chunk,
@@ -439,13 +472,213 @@ uint[16] compress(const ref uint[8] chainingValue, const ref uint[16] m,
     return s;
 }
 
-/// Input is zero-padded to a full block.
-uint[16] bytesToWords(scope const(ubyte)[] input)
+/// Chunks per subtreeCV() leaf, hashed into one buffer and merged there so
+/// parent levels also fill the vector lanes.
+enum LeafChunks = 64;
+
+/// Whether n-lane vectors and every operation of the kernels compile.
+enum hasLanes(size_t n) = is(__vector(uint[n])) &&
+    __traits(compiles, (ref __vector(uint[n]) x) => rotr!7(x));
+
+// Widest native vector, in 32-bit lanes. LLVM emulates any width, so LDC
+// checks target features.
+// GDC rejects the widths the target lacks. DMD only has 128-bit shifts.
+version (BLAKE3DD_NO_SIMD)
+    enum NativeLanes = 1;
+else version (LDC)
+{
+    version (X86_64)
+        version = BLAKE3DD_LDC_X86;
+    else version (X86)
+        version = BLAKE3DD_LDC_X86;
+
+    version (BLAKE3DD_LDC_X86)
+        enum NativeLanes =
+            __traits(targetHasFeature, "avx512f") ? 16 :
+            __traits(targetHasFeature, "avx2") ? 8 :
+            __traits(targetHasFeature, "sse2") ? 4 : 1;
+    else version (AArch64)
+        enum NativeLanes = 4;
+    else version (ARM)
+        enum NativeLanes = __traits(targetHasFeature, "neon") ? 4 : 1;
+    else
+        enum NativeLanes = 1;
+}
+else version (GNU)
+    enum NativeLanes = 16;
+else version (D_SIMD)
+    enum NativeLanes = 4;
+else
+    enum NativeLanes = 1;
+
+/// Chunks or parents compressed side by side with SIMD, 1 without.
+enum Lanes =
+    NativeLanes >= 16 && hasLanes!16 ? 16 :
+    NativeLanes >= 8 && hasLanes!8 ? 8 :
+    NativeLanes >= 4 && hasLanes!4 ? 4 : 1;
+
+version (DigitalMars) version (D_SIMD)
+    private import core.simd : __simd_ib, XMM;
+
+// NOTE: Vectors pass by ref below. LDC 1.40 crashes on 64-byte vector rvalue
+// arguments and emits invalid IR for vector arguments on PowerPC.
+
+/// Rotates each lane of x right by n bits.
+void rotr(uint n, V)(ref V x) pure nothrow @nogc
+{
+    pragma(inline, true);
+    version (DigitalMars)
+        x = cast(V)__simd_ib(XMM.PSRLD, x, n) |
+            cast(V)__simd_ib(XMM.PSLLD, x, 32 - n);
+    else
+        x = (x >> n) | (x << (32 - n));
+}
+
+/// g() over vectors, one input per lane.
+void gv(V)(ref V a, ref V b, ref V c, ref V d, const ref V m1, const ref V m2)
     pure nothrow @nogc
 {
-    uint[16] words;
-    foreach (i, ubyte b; input)
-        words[i / 4] |= cast(uint)b << (8 * (i % 4));
+    pragma(inline, true);
+    a = a + b + m1; d ^= a; rotr!16(d);
+    c = c + d;      b ^= c; rotr!12(b);
+    a = a + b + m2; d ^= a; rotr!8(d);
+    c = c + d;      b ^= c; rotr!7(b);
+}
+
+/// compress() over vectors of full blocks, updating the chaining values h.
+void compressLanes(V)(ref V[8] h, const ref V[16] m,
+    const ref V counterLow, const ref V counterHigh, uint f)
+    pure nothrow @nogc
+{
+    V[16] s = void;
+    static foreach (i; 0 .. 8)
+        s[i] = h[i];
+    static foreach (i; 0 .. 4)
+        s[8 + i] = IV[i];
+    s[12] = counterLow;
+    s[13] = counterHigh;
+    s[14] = BlockLength;
+    s[15] = f;
+
+    static foreach (r; 0 .. 7)
+    {
+        gv(s[0], s[4], s[8],  s[12], m[schedule[r][0]],  m[schedule[r][1]]);
+        gv(s[1], s[5], s[9],  s[13], m[schedule[r][2]],  m[schedule[r][3]]);
+        gv(s[2], s[6], s[10], s[14], m[schedule[r][4]],  m[schedule[r][5]]);
+        gv(s[3], s[7], s[11], s[15], m[schedule[r][6]],  m[schedule[r][7]]);
+        gv(s[0], s[5], s[10], s[15], m[schedule[r][8]],  m[schedule[r][9]]);
+        gv(s[1], s[6], s[11], s[12], m[schedule[r][10]], m[schedule[r][11]]);
+        gv(s[2], s[7], s[8],  s[13], m[schedule[r][12]], m[schedule[r][13]]);
+        gv(s[3], s[4], s[9],  s[14], m[schedule[r][14]], m[schedule[r][15]]);
+    }
+
+    static foreach (i; 0 .. 8)
+        h[i] = s[i] ^ s[i + 8];
+}
+
+/// Writes to cvs the chaining values of n consecutive whole chunks.
+void chunksCV(size_t n)(scope const(ubyte)[] input,
+    const ref uint[8] key, ulong counter, uint flags, scope uint[8][] cvs)
+    pure nothrow @nogc
+{
+    alias V = __vector(uint[n]);
+
+    V[8] h = void;
+    static foreach (i; 0 .. 8)
+        h[i] = key[i];
+    V counterLow = void, counterHigh = void;
+    foreach (j; 0 .. n)
+    {
+        counterLow.array[j] = cast(uint)(counter + j);
+        counterHigh.array[j] = cast(uint)((counter + j) >> 32);
+    }
+
+    foreach (b; 0 .. ChunkLength / BlockLength)
+    {
+        V[16] m = void;
+        foreach (j; 0 .. n)
+        {
+            size_t start = j * ChunkLength + b * BlockLength;
+            const(ubyte)[] blk = input[start .. start + BlockLength];
+            static foreach (w; 0 .. 16)
+                m[w].array[j] = loadWord(blk[w * 4 .. w * 4 + 4]);
+        }
+
+        uint f = flags;
+        if (b == 0)
+            f |= Flag.chunkStart;
+        if (b == ChunkLength / BlockLength - 1)
+            f |= Flag.chunkEnd;
+        compressLanes(h, m, counterLow, counterHigh, f);
+    }
+
+    foreach (j; 0 .. n)
+        static foreach (i; 0 .. 8)
+            cvs[j][i] = h[i].array[j];
+}
+
+/// Writes to cvs the parent chaining values of n pairs of children. cvs may
+/// overlap the start of children.
+void parentsCV(size_t n)(scope const(uint[8])[] children,
+    const ref uint[8] key, uint flags, scope uint[8][] cvs)
+    pure nothrow @nogc
+{
+    alias V = __vector(uint[n]);
+
+    V[16] m = void;
+    foreach (j; 0 .. n)
+    {
+        static foreach (w; 0 .. 8)
+        {
+            m[w].array[j] = children[2 * j][w];
+            m[w + 8].array[j] = children[2 * j + 1][w];
+        }
+    }
+
+    V[8] h = void;
+    static foreach (i; 0 .. 8)
+        h[i] = key[i];
+    V zero = 0;
+    compressLanes(h, m, zero, zero, flags | Flag.parent);
+
+    foreach (j; 0 .. n)
+        static foreach (i; 0 .. 8)
+            cvs[j][i] = h[i].array[j];
+}
+
+/// Little-endian word from the first 4 bytes of input, at any alignment.
+uint loadWord(scope const(ubyte)[] input)
+    pure nothrow @nogc @trusted
+{
+    pragma(inline, true);
+    version (LittleEndian)
+    {
+        uint word = void;
+        (cast(ubyte*)&word)[0 .. 4] = input[0 .. 4];
+        return word;
+    }
+    else
+        return input[0] | input[1] << 8 | input[2] << 16 | input[3] << 24;
+}
+
+/// Little-endian words of a block. Input is zero-padded to a full block.
+uint[16] bytesToWords(scope const(ubyte)[] input)
+    pure nothrow @nogc @trusted
+{
+    uint[16] words = void;
+    version (LittleEndian)
+    {
+        // Byte copy, so input needs no alignment.
+        ubyte[] bytes = (cast(ubyte*)words.ptr)[0 .. BlockLength];
+        bytes[0 .. input.length] = input;
+        bytes[input.length .. $] = 0;
+    }
+    else
+    {
+        words[] = 0;
+        foreach (i, ubyte b; input)
+            words[i / 4] |= cast(uint)b << (8 * (i % 4));
+    }
     return words;
 }
 
@@ -834,4 +1067,37 @@ unittest
     b3.threads = 1000;
     b3.put(input);
     assert(b3.finish() == expected);
+}
+
+// SIMD kernels of every width the compiler accepts must match the scalar path
+unittest
+{
+    ubyte[] input = testInput(16 * ChunkLength);
+    uint[8] key = IV;
+    ulong counter = (1UL << 32) - 3; // carries into the high counter word
+
+    static foreach (size_t n; [ 4, 8, 16 ])
+    {
+        static if (hasLanes!n)
+        {{
+            uint[8][n] got, expected;
+            chunksCV!n(input[0 .. n * ChunkLength], key, counter, Flag.keyedHash, got);
+            foreach (j; 0 .. n)
+                expected[j] = chunkCV(input[j * ChunkLength .. (j + 1) * ChunkLength],
+                    key, counter + j, Flag.keyedHash);
+            assert(got == expected);
+
+            uint[8][2 * n] children = expected ~ expected;
+            parentsCV!n(children, key, Flag.keyedHash, got);
+            foreach (j; 0 .. n)
+            {
+                uint[16] m = void;
+                m[0 .. 8] = children[2 * j];
+                m[8 .. 16] = children[2 * j + 1];
+                expected[j] = compress(key, m, BlockLength, 0,
+                    Flag.keyedHash | Flag.parent)[0 .. 8];
+            }
+            assert(got == expected);
+        }}
+    }
 }
