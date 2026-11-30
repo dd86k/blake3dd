@@ -521,11 +521,17 @@ version (DigitalMars) version (D_SIMD)
 // NOTE: Vectors pass by ref below. LDC 1.40 emits invalid IR for vector
 // arguments on PowerPC.
 
+version (LDC)
+{
+    private import ldc.simd : shufflevector;
+    version = BLAKE3DD_SHUFFLE;
+}
+
 version (GNU)
 {
     private import gcc.builtins;
     private import gcc.simd : shufflevector;
-    private import std.meta : aliasSeqOf;
+    version = BLAKE3DD_SHUFFLE;
 
     // Whether rotates by 8 and 16 use byte shuffles. GCC leaves them as
     // shifts, LLVM already does this. Without SSSE3 (PSHUFB) GCC emulates
@@ -539,6 +545,20 @@ version (GNU)
 }
 else
     enum ByteRotate = false;
+
+// Whether message words load as whole vectors and get transposed with
+// shuffles. Lane inserts otherwise.
+version (BLAKE3DD_SHUFFLE)
+{
+    private import std.meta : aliasSeqOf;
+
+    version (LittleEndian)
+        enum Transpose = true;
+    else
+        enum Transpose = false;
+}
+else
+    enum Transpose = false;
 
 /// Byte indices rotating each 32-bit lane of a length-byte vector right by
 /// bits, a multiple of 8.
@@ -609,6 +629,73 @@ void compressLanes(V)(ref V[8] h, const ref V[16] m,
         h[i] = s[i] ^ s[i + 8];
 }
 
+/// Transposes r in place, n vectors of n words, with 32 and 64-bit
+/// interleaves inside 128-bit halves (x86 unpack), then a 128-bit permute.
+void transpose(size_t n)(ref __vector(uint[n])[n] r) pure nothrow @nogc
+{
+    pragma(inline, true);
+    alias V = __vector(uint[n]);
+    static if (n == 8)
+    {
+        enum int[] lo32 = [ 0, 8, 1, 9, 4, 12, 5, 13 ];
+        enum int[] hi32 = [ 2, 10, 3, 11, 6, 14, 7, 15 ];
+        enum int[] lo64 = [ 0, 1, 8, 9, 4, 5, 12, 13 ];
+        enum int[] hi64 = [ 2, 3, 10, 11, 6, 7, 14, 15 ];
+        enum int[] lo128 = [ 0, 1, 2, 3, 8, 9, 10, 11 ];
+        enum int[] hi128 = [ 4, 5, 6, 7, 12, 13, 14, 15 ];
+    }
+    else
+    {
+        enum int[] lo32 = [ 0, 4, 1, 5 ];
+        enum int[] hi32 = [ 2, 6, 3, 7 ];
+        enum int[] lo64 = [ 0, 1, 4, 5 ];
+        enum int[] hi64 = [ 2, 3, 6, 7 ];
+    }
+    alias shuffle(int[] indices) = shufflevector!(V, aliasSeqOf!indices);
+
+    V[n] t = void;
+    static foreach (k; 0 .. n / 2)
+    {
+        t[2 * k] = shuffle!lo32(r[2 * k], r[2 * k + 1]);
+        t[2 * k + 1] = shuffle!hi32(r[2 * k], r[2 * k + 1]);
+    }
+    // r[4 * k + w] gets word w (and w + 4) of rows 4 * k to 4 * k + 3.
+    static foreach (k; 0 .. n / 4)
+    {
+        r[4 * k] = shuffle!lo64(t[4 * k], t[4 * k + 2]);
+        r[4 * k + 1] = shuffle!hi64(t[4 * k], t[4 * k + 2]);
+        r[4 * k + 2] = shuffle!lo64(t[4 * k + 1], t[4 * k + 3]);
+        r[4 * k + 3] = shuffle!hi64(t[4 * k + 1], t[4 * k + 3]);
+    }
+    static if (n == 8)
+    {
+        static foreach (w; 0 .. 4)
+        {
+            t[w] = shuffle!lo128(r[w], r[w + 4]);
+            t[w + 4] = shuffle!hi128(r[w], r[w + 4]);
+        }
+        r = t;
+    }
+}
+
+/// Loads n blocks of 16 words, stride bytes apart in input, so m[w] holds
+/// word w of every block.
+void loadTransposed(size_t n)(scope const(ubyte)[] input, size_t stride,
+    ref __vector(uint[n])[16] m) pure nothrow @nogc
+{
+    pragma(inline, true);
+    alias V = __vector(uint[n]);
+    static foreach (q; 0 .. 16 / n)
+    {{
+        V[n] r = void;
+        static foreach (j; 0 .. n)
+            loadVector(input[j * stride + q * V.sizeof .. $], r[j]);
+        transpose!n(r);
+        static foreach (w; 0 .. n)
+            m[q * n + w] = r[w];
+    }}
+}
+
 /// Writes to cvs the chaining values of n consecutive whole chunks.
 void chunksCV(size_t n)(scope const(ubyte)[] input,
     const ref uint[8] key, ulong counter, uint flags, scope uint[8][] cvs)
@@ -629,12 +716,17 @@ void chunksCV(size_t n)(scope const(ubyte)[] input,
     foreach (b; 0 .. ChunkLength / BlockLength)
     {
         V[16] m = void;
-        foreach (j; 0 .. n)
+        static if (Transpose)
+            loadTransposed!n(input[b * BlockLength .. $], ChunkLength, m);
+        else
         {
-            size_t start = j * ChunkLength + b * BlockLength;
-            const(ubyte)[] blk = input[start .. start + BlockLength];
-            static foreach (w; 0 .. 16)
-                m[w].array[j] = loadWord(blk[w * 4 .. w * 4 + 4]);
+            foreach (j; 0 .. n)
+            {
+                size_t start = j * ChunkLength + b * BlockLength;
+                const(ubyte)[] blk = input[start .. start + BlockLength];
+                static foreach (w; 0 .. 16)
+                    m[w].array[j] = loadWord(blk[w * 4 .. w * 4 + 4]);
+            }
         }
 
         uint f = flags;
@@ -645,9 +737,7 @@ void chunksCV(size_t n)(scope const(ubyte)[] input,
         compressLanes(h, m, counterLow, counterHigh, f);
     }
 
-    foreach (j; 0 .. n)
-        static foreach (i; 0 .. 8)
-            cvs[j][i] = h[i].array[j];
+    storeCVs!n(h, cvs);
 }
 
 /// Writes to cvs the parent chaining values of n pairs of children. cvs may
@@ -659,12 +749,17 @@ void parentsCV(size_t n)(scope const(uint[8])[] children,
     alias V = __vector(uint[n]);
 
     V[16] m = void;
-    foreach (j; 0 .. n)
+    static if (Transpose)
+        loadTransposed!n(cast(const(ubyte)[])children, BlockLength, m);
+    else
     {
-        static foreach (w; 0 .. 8)
+        foreach (j; 0 .. n)
         {
-            m[w].array[j] = children[2 * j][w];
-            m[w + 8].array[j] = children[2 * j + 1][w];
+            static foreach (w; 0 .. 8)
+            {
+                m[w].array[j] = children[2 * j][w];
+                m[w + 8].array[j] = children[2 * j + 1][w];
+            }
         }
     }
 
@@ -674,9 +769,41 @@ void parentsCV(size_t n)(scope const(uint[8])[] children,
     V zero = 0;
     compressLanes(h, m, zero, zero, flags | Flag.parent);
 
-    foreach (j; 0 .. n)
-        static foreach (i; 0 .. 8)
-            cvs[j][i] = h[i].array[j];
+    storeCVs!n(h, cvs);
+}
+
+/// Stores the 8 words of lane j of h into cvs[j].
+void storeCVs(size_t n)(ref __vector(uint[n])[8] h, scope uint[8][] cvs)
+    pure nothrow @nogc
+{
+    pragma(inline, true);
+    static if (Transpose)
+    {
+        alias V = __vector(uint[n]);
+        static foreach (q; 0 .. 8 / n)
+        {{
+            V[n] r = void;
+            static foreach (w; 0 .. n)
+                r[w] = h[q * n + w];
+            transpose!n(r);
+            static foreach (j; 0 .. n)
+                cvs[j][q * n .. (q + 1) * n] = r[j].array;
+        }}
+    }
+    else
+    {
+        foreach (j; 0 .. n)
+            static foreach (i; 0 .. 8)
+                cvs[j][i] = h[i].array[j];
+    }
+}
+
+/// Loads input[0 .. V.sizeof] into v, at any alignment.
+void loadVector(V)(scope const(ubyte)[] input, ref V v)
+    pure nothrow @nogc @trusted
+{
+    pragma(inline, true);
+    (cast(ubyte*)&v)[0 .. V.sizeof] = input[0 .. V.sizeof];
 }
 
 /// Little-endian word from the first 4 bytes of input, at any alignment.
