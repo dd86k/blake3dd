@@ -119,11 +119,11 @@ vector lane. The width is picked at compile time from the target:
 
 | Compiler | Lanes                                             |
 |----------|---------------------------------------------------|
-| LDC      | 16 (AVX-512F), 8 (AVX2), 4 (SSE2, NEON)           |
-| GDC      | 16, 8, or 4, whichever `__vector` the target has  |
+| LDC      | 8 (AVX2), 4 (SSE2, NEON)                          |
+| GDC      | 8 or 4, whichever `__vector` the target has       |
 | DMD      | 4 (`D_SIMD`, SSE2)                                |
 
-AVX2 and AVX-512 need `-mcpu=native` (LDC, DMD) or `-march=native` (GDC), or
+AVX2 needs `-mcpu=native` (LDC, DMD) or `-march=native` (GDC), or
 an equivalent. Other targets fall back to scalar code. `-version=BLAKE3DD_NO_SIMD`
 forces the scalar path. Small inputs, partial chunks, and output stay scalar.
 
@@ -134,7 +134,7 @@ forces the scalar path. Small inputs, partial chunks, and output stay scalar.
 | Threads | 1    | 2    | 4     | 8     | 16    | 32    |
 |---------|------|------|-------|-------|-------|-------|
 | LDC     | 3594 | 5819 | 10038 | 18509 | 24185 | 24970 |
-| GDC     | 3269 | 5337 | 9826  | 15728 | 22671 | 25552 |
+| GDC     | 3711 | 5941 | 10831 | 17003 | 26269 | 27618 |
 | DMD     | 666  | 1193 | 2212  | 3925  | 6037  | 8151  |
 
 In MiB/s. Prefer LDC or GDC.

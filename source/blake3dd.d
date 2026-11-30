@@ -494,7 +494,6 @@ else version (LDC)
 
     version (BLAKE3DD_LDC_X86)
         enum NativeLanes =
-            __traits(targetHasFeature, "avx512f") ? 16 :
             __traits(targetHasFeature, "avx2") ? 8 :
             __traits(targetHasFeature, "sse2") ? 4 : 1;
     else version (AArch64)
@@ -505,7 +504,7 @@ else version (LDC)
         enum NativeLanes = 1;
 }
 else version (GNU)
-    enum NativeLanes = 16;
+    enum NativeLanes = 8;
 else version (D_SIMD)
     enum NativeLanes = 4;
 else
@@ -513,15 +512,43 @@ else
 
 /// Chunks or parents compressed side by side with SIMD, 1 without.
 enum Lanes =
-    NativeLanes >= 16 && hasLanes!16 ? 16 :
     NativeLanes >= 8 && hasLanes!8 ? 8 :
     NativeLanes >= 4 && hasLanes!4 ? 4 : 1;
 
 version (DigitalMars) version (D_SIMD)
     private import core.simd : __simd_ib, XMM;
 
-// NOTE: Vectors pass by ref below. LDC 1.40 crashes on 64-byte vector rvalue
-// arguments and emits invalid IR for vector arguments on PowerPC.
+// NOTE: Vectors pass by ref below. LDC 1.40 emits invalid IR for vector
+// arguments on PowerPC.
+
+version (GNU)
+{
+    private import gcc.builtins;
+    private import gcc.simd : shufflevector;
+    private import std.meta : aliasSeqOf;
+
+    // Whether rotates by 8 and 16 use byte shuffles. GCC leaves them as
+    // shifts, LLVM already does this. Without SSSE3 (PSHUFB) GCC emulates
+    // byte shuffles slowly.
+    version (X86_64)
+        enum ByteRotate = __traits(compiles, __builtin_ia32_pshufb128);
+    else version (X86)
+        enum ByteRotate = __traits(compiles, __builtin_ia32_pshufb128);
+    else
+        enum ByteRotate = false;
+}
+else
+    enum ByteRotate = false;
+
+/// Byte indices rotating each 32-bit lane of a length-byte vector right by
+/// bits, a multiple of 8.
+int[] rotrBytes(size_t length, uint bits)
+{
+    int[] indices;
+    foreach (i; 0 .. length)
+        indices ~= cast(int)((i & ~3) | ((i + bits / 8) & 3));
+    return indices;
+}
 
 /// Rotates each lane of x right by n bits.
 void rotr(uint n, V)(ref V x) pure nothrow @nogc
@@ -530,6 +557,12 @@ void rotr(uint n, V)(ref V x) pure nothrow @nogc
     version (DigitalMars)
         x = cast(V)__simd_ib(XMM.PSRLD, x, n) |
             cast(V)__simd_ib(XMM.PSLLD, x, 32 - n);
+    else static if (ByteRotate && n % 8 == 0)
+    {
+        alias B = __vector(ubyte[V.sizeof]);
+        B bytes = cast(B)x;
+        x = cast(V)shufflevector(bytes, bytes, aliasSeqOf!(rotrBytes(V.sizeof, n)));
+    }
     else
         x = (x >> n) | (x << (32 - n));
 }
@@ -1076,7 +1109,7 @@ unittest
     uint[8] key = IV;
     ulong counter = (1UL << 32) - 3; // carries into the high counter word
 
-    static foreach (size_t n; [ 4, 8, 16 ])
+    static foreach (size_t n; [ 4, 8 ])
     {
         static if (hasLanes!n)
         {{
